@@ -2891,7 +2891,17 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
+function isDirectEntry(metaUrl) {
+  if (!process.argv[1]) return false;
+  const resolveReal = value => {
+    try { return realpathSync.native(value); } catch { return path.resolve(value); }
+  };
+  const a = resolveReal(process.argv[1]);
+  const b = resolveReal(fileURLToPath(metaUrl));
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+if (isDirectEntry(import.meta.url)) {
   void main().catch(err => {
     process.stderr.write(`${err?.message ?? err}\n`);
     process.exit(1);
