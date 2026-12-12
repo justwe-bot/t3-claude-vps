@@ -158,7 +158,7 @@ export function createHarnessAdapter(context) {
       let sessionId, channel;
       try{
         (options?.signal??input.signal)?.throwIfAborted();
-        if(!path.win32.isAbsolute(input.cwd)||!(await stat(input.cwd)).isDirectory())throw new Error('Select an existing local Windows project');
+        if(!path.isAbsolute(input.cwd)||!(await stat(input.cwd)).isDirectory())throw new Error('Select an existing local project');
         const health=await preflight.health();
         if(input.kind==='fork'&&!health.capabilities.includes('native-fork'))throw new Error('Remote bridge has not loaded native fork support; reconnect after installing both sides.');
         const parent=input.environment?.CODEXHOST_THREAD_ID || input.environment?.CODEX_THREAD_ID;

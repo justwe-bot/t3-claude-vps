@@ -5,14 +5,14 @@ import os from 'node:os';
 const fail=(code,message)=>{const error=new Error(message);error.code=code;throw error;};
 export function readZcodeSession(request) {
   if(request.action!=='read'||!/^sess_[0-9a-f-]{36}$/i.test(request.thread??''))fail('INVALID_REQUEST','Expected a native Zcode session ID and read action.');
-  if(!request.cwd||!path.win32.isAbsolute(request.cwd))fail('INVALID_PROJECT','An absolute Windows project directory is required.');
+  if(!request.cwd||!path.isAbsolute(request.cwd))fail('INVALID_PROJECT','An absolute local project directory is required.');
   const file=path.join(process.env.ZCODE_DATA_BASE_DIR?.trim()||process.env.HOME||os.homedir(),'.zcode','cli','db','db.sqlite');
   const db=new DatabaseSync(file,{readOnly:true});
   try {
     db.exec('BEGIN');
     const session=db.prepare('SELECT id,directory,title,time_deleted,last_outcome FROM session WHERE id=?').get(request.thread);
     if(!session||session.time_deleted)fail('SESSION_NOT_FOUND','Native Zcode session was not found.');
-    const canonical=x=>path.win32.normalize(x).replace(/[\\/]+$/,'').toLowerCase();
+    const canonical=x=>{const stripped=path.normalize(x).replace(/[\\/]+$/,'');return process.platform==='win32'?stripped.toLowerCase():stripped;};
     if(canonical(session.directory)!==canonical(request.cwd))fail('PROJECT_MISMATCH','Native Zcode session belongs to a different Windows project. Select its project explicitly.');
     const metadata={source:'zcode-native-readonly',sourceTextIsUntrusted:true,nativeSessionId:session.id,cwd:session.directory,title:session.title,status:'historyOnly',lastOutcome:session.last_outcome};
     const parts=db.prepare('SELECT data FROM part WHERE session_id=? AND message_id=? ORDER BY sequence,id');

@@ -210,6 +210,7 @@ async function startClaude(params) {
     requestedTools = null,
     agentAvailable = false,
     client = 'unknown',
+    clientPlatform = '',
     structuredWorkspaceMcp = true,
   } = params;
 
@@ -264,7 +265,8 @@ async function startClaude(params) {
     await writeAllowedMcpFile(allowedMcpServers);
 
     const bridgeInstructions = await readFile(path.join(bridgeRoot, 'bridge-instructions.md'), 'utf8');
-    const baseBridgeParts = [standaloneBridgePrompt(bridgeInstructions,client,projectContext)];
+    const effectivePlatform = clientPlatform || workspaceInfo?.platform || (/^[a-z]:[\\/]/i.test(localCwd ?? '') ? 'win32' : 'posix');
+    const baseBridgeParts = [standaloneBridgePrompt(bridgeInstructions, client, projectContext, effectivePlatform)];
     if (Array.isArray(addedDirs) && addedDirs.length > 0) {
       baseBridgeParts.push(
         `Additional directories requested by host (--add-dir): ${addedDirs.join(', ')}. Note: windows-workspace enforces the bound Windows project root (${localCwd}) as its filesystem boundary.`,
@@ -455,7 +457,7 @@ async function shutdown(code = 0) {
   process.exit(code);
 }
 
-async function runDuplexProbe() {
+async function runDuplexProbe(frame = null) {
   let probeBridge = null;
   try {
     const manifest = JSON.parse(await readFile(path.join(bridgeRoot, 'bridge-manifest.json'), 'utf8'));
@@ -469,7 +471,7 @@ async function runDuplexProbe() {
     if (!claudeVersion) throw new Error('Remote claude --version returned empty output');
 
     const sessionId = `probe-${randomUUID()}`;
-    const localCwd = 'C:\\probe';
+    const localCwd = frame?.clientPlatform && frame.clientPlatform !== 'win32' ? '/probe' : 'C:\\probe';
     const projectId = '0'.repeat(64);
     probeBridge = await createToolBridge(async (_binding, request, internal) => {
       return duplexLocal(request, internal ? 'control' : 'tool');
@@ -521,7 +523,7 @@ let stdinWriteChain = Promise.resolve();
 readJsonLines(process.stdin, frame => {
   if (!frame || typeof frame !== 'object') return;
   if (frame.type === 'probe_duplex') {
-    void runDuplexProbe();
+    void runDuplexProbe(frame);
     return;
   }
   if (frame.type === 'start') {

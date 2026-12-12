@@ -4,12 +4,19 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
 export async function prepareWorkspace(info, root = path.join(os.homedir(),'windows-local-work')) {
-  if (!info || typeof info.cwd!=='string' || !/^[a-z]:[\\/]/i.test(info.cwd) || /[\0\r\n]/.test(info.cwd) || !/^[a-f0-9]{64}$/.test(info.projectId) || typeof info.machineId!=='string' || !info.machineId || /[\0\r\n]/.test(info.machineId)) throw new Error('A verified Windows project identity is required');
-  const localCwd = path.win32.normalize(info.cwd).replace(/[\\/]+$/, '');
-  const key = localCwd.toLowerCase();
-  if(createHash('sha256').update(info.machineId+'\n'+key).digest('hex')!==info.projectId)throw new Error('Windows project identity does not match its machine and canonical path');
-  const name = path.win32.basename(localCwd).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  const isWinPath = typeof info?.cwd === 'string' && /^[a-z]:[\\/]/i.test(info.cwd);
+  const isPosixPath = typeof info?.cwd === 'string' && info.cwd.startsWith('/');
+  if (!info || typeof info.cwd!=='string' || (!isWinPath && !isPosixPath) || /[\0\r\n]/.test(info.cwd) || !/^[a-f0-9]{64}$/.test(info.projectId) || typeof info.machineId!=='string' || !info.machineId || /[\0\r\n]/.test(info.machineId)) throw new Error('A verified local project identity is required');
+  const normalizedPosix = isPosixPath ? path.posix.normalize(info.cwd) : '';
+  const localCwd = isWinPath
+    ? path.win32.normalize(info.cwd).replace(/[\\/]+$/, '')
+    : (normalizedPosix.length > 1 ? normalizedPosix.replace(/\/+$/, '') : normalizedPosix);
+  const key = isWinPath ? localCwd.toLowerCase() : localCwd;
+  if(createHash('sha256').update(info.machineId+'\n'+key).digest('hex')!==info.projectId)throw new Error('Local project identity does not match its machine and canonical path');
+  const rawName = isWinPath ? path.win32.basename(localCwd) : path.posix.basename(localCwd);
+  const name = (rawName || 'root').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
   if (!name || name === '.' || name === '..') throw new Error('Invalid project name');
+  const filesLiveOn = info.platform === 'darwin' ? 'macos' : info.platform === 'linux' ? 'linux' : (isWinPath ? 'windows' : 'posix');
   await fs.mkdir(root, {recursive:true, mode:0o700});
   // Retain legacy paths when identity matches; suffixes never imply a second copy.
   const legacySuffix = createHash('sha256').update(key).digest('hex').slice(0,10);
@@ -18,7 +25,7 @@ export async function prepareWorkspace(info, root = path.join(os.homedir(),'wind
     await fs.mkdir(directory,{recursive:true,mode:0o700});
     if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error('Coordination directory must not be a symlink');
     const file = path.join(directory,'.windows-project.json');
-    const value = {version:2,localCwd,key,projectId:info.projectId,machineId:info.machineId,machine:info.machine,filesLiveOn:'windows',verifiedAt:new Date().toISOString()};
+    const value = {version:2,localCwd,key,projectId:info.projectId,machineId:info.machineId,machine:info.machine,filesLiveOn,verifiedAt:new Date().toISOString()};
     // Publish a complete mapping atomically. Concurrent first opens must not read
     // the empty/partial file left between an exclusive open and its first write.
     if(!await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e;})){

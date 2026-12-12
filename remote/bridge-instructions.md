@@ -25,7 +25,7 @@ Claude Code 和它的登录状态在这台 VPS 上；用户选中的项目、文
 | `read` / `list` | 读文件（带 sha256；支持 0 基 `offset`/`limit` 或 1 基 `startLine`/`endLine`）；列目录 |
 | `search` | 按字面搜索；用 `searchId` + `nextOffset` 继续读，直到 `hasMore` 为 false |
 | `write` / `edit` | 需要当前 sha256 作为 `expectedHash`（新文件用 `absent`）；`edit` 只替换唯一且完全匹配的一处 |
-| `run` | PowerShell 7 的 `script`，或 `executable` + `args`；`requestId` 不能重复；可选 `workingDirectory`、`waitMs`（≤ 30000）、`artifacts` |
+| `run` | 在 Windows 上执行 PowerShell 7 的 `script`，在 macOS/Linux 上执行本地 POSIX Shell（`/bin/zsh -lc` 或 `/bin/bash -lc`）的 `script`，或 `executable` + `args`；`requestId` 不能重复；可选 `workingDirectory`、`waitMs`（≤ 30000）、`artifacts` |
 | `job` / `jobs` | `status`、`cancel`，或按字节偏移分页读 `output`；读输出，不要重跑命令。中断且锁未释放时可用 `reclaim`；已启动的任务只有在用户确认整个命令进程树都已退出后才能提供 `confirmedNoDescendants: true`。 |
 | `media` | 把图片/PDF（≤ 5 MiB）传过来给原生 Read；视频只返回路径和大小。向用户展示、引用或嵌入图片/文件链接时，始终使用原始 Windows 路径（`source`），不要输出 `.bridge-media` 远端缓存路径 |
 | `artifact` | 核对生成的文件，返回可放进回答的 Markdown |

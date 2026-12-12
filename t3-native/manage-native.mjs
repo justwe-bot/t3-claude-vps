@@ -265,8 +265,8 @@ async function main() {
   if (unexpected.length || !['install', 'status', 'uninstall'].includes(action)) {
     throw new Error('参数无效。运行 node t3-native/manage-native.mjs --help 查看用法。');
   }
-  if (process.platform !== 'win32' || Number(process.versions.node.split('.')[0]) < 24) {
-    throw new Error('此安装包需要 Windows 和 Node.js 24 或更新版本。');
+  if (Number(process.versions.node.split('.')[0]) < 24) {
+    throw new Error('此安装包需要 Node.js 24 或更新版本。');
   }
 
   const requestedHome = path.resolve(values['t3-home'] ?? process.env.T3CODE_HOME ?? path.join(os.homedir(), '.t3'));

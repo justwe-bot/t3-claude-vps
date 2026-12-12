@@ -50,8 +50,14 @@ export function validateMcpLimits(value={}){
   return result;
 }
 function killProcessTree(child){
-  if(process.platform==='win32'&&child.pid)execFile('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true},()=>{});
-  else child.kill();
+  if(!child||child.exitCode!==null)return;
+  if(process.platform==='win32'&&child.pid){
+    execFile('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true},()=>{});
+  }else if(child.pid){
+    try{process.kill(-child.pid,'SIGKILL');}catch{try{child.kill('SIGKILL');}catch{}}
+  }else{
+    try{child.kill();}catch{}
+  }
 }
 export function createMcpRuntime({spawnProcess=spawn,terminateProcess=killProcessTree,limits:settings={},runtimeDir=here,nodeExecutable=process.execPath}={}){
 const limits=validateMcpLimits(settings),clients=new Map(),opening=new Map(),closing=new Set();
@@ -92,7 +98,7 @@ async function request(request,info){
     const output=path.join(info.cwd,'.claude-vps','browser',request.sessionId);
     await fs.mkdir(output,{recursive:true});
     if(reservation.cancelled)throw new Error('Browser initialization was cancelled; no process was started');
-    const child=spawnProcess(nodeExecutable,[path.join(runtimeDir,'node_modules','@playwright','mcp','cli.js'),'--browser','chrome','--isolated','--output-dir',output,'--timeout-navigation','45000'],{cwd:info.cwd,env,windowsHide:true,stdio:['pipe','pipe','pipe']});
+    const child=spawnProcess(nodeExecutable,[path.join(runtimeDir,'node_modules','@playwright','mcp','cli.js'),'--browser','chrome','--isolated','--output-dir',output,'--timeout-navigation','45000'],{cwd:info.cwd,env,windowsHide:true,detached:process.platform!=='win32',stdio:['pipe','pipe','pipe']});
     c={child,sessionId:request.sessionId,projectId:info.projectId,pending:new Map(),tools:new Set(),stderr:'',initialized:false};clients.set(key,c);
     child.stderr.on('data',b=>c.stderr=(c.stderr+b).slice(-2000));
     child.on('error',error=>stop(key,error,c,true));

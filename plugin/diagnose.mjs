@@ -152,7 +152,7 @@ function duplexProbeOnRoute(config,route,{spawnProcess,timeoutMs}){
       }
     });
     child.on('close',code=>finish(code===0&&value?null:Object.assign(Error('Remote relay duplex probe did not complete'),{code:code===255?'SSH_CONNECTION_FAILED':'REMOTE_HEALTH_FAILED'})));
-    child.stdin.write(JSON.stringify({type:'probe_duplex'})+'\n');
+    child.stdin.write(JSON.stringify({type:'probe_duplex',clientPlatform:process.platform})+'\n');
   });
 }
 
@@ -221,9 +221,13 @@ export async function diagnose({root=here,installedRoot=path.join(os.homedir(),'
     })(),
     (async()=>{const present=await exists(path.join(target,'runtime','node_modules','@playwright','mcp','cli.js'));add('optional-playwright',present?'ok':'not-installed',{execution:'windows',scope:'dependency-only'});})(),
     (async()=>{if(!config)return;
-      const [ssh,pwsh,hostVersion]=await Promise.all([exists(config.sshExecutable),exists(config.pwshExecutable),config.hostRoot?json(path.join(config.hostRoot,'app','codexhost-distribution.json')).catch(()=>null):Promise.resolve(null)]);
+      const requirePwsh=process.platform==='win32';
+      const [ssh,pwsh,hostVersion]=await Promise.all([exists(config.sshExecutable),config.pwshExecutable?exists(config.pwshExecutable):Promise.resolve(false),config.hostRoot?json(path.join(config.hostRoot,'app','codexhost-distribution.json')).catch(()=>null):Promise.resolve(null)]);
       let sshVersion=null;try{if(ssh)sshVersion=await probeSsh(config);}catch{}
-      add('ssh-executable',ssh&&sshVersion?'ok':'unavailable',{path:config.sshExecutable,version:sshVersion},true);add('powershell-executable',pwsh?'ok':'unavailable',{},true);add('host-version','info',{mode:config.hostRoot?'codexhost':'t3-only',version:version(hostVersion?.version)});
+      add('ssh-executable',ssh&&sshVersion?'ok':'unavailable',{path:config.sshExecutable,version:sshVersion},true);
+      if(requirePwsh||config.pwshExecutable)add('powershell-executable',pwsh?'ok':'unavailable',{},requirePwsh);
+      else add('local-shell','ok',{shell:process.env.SHELL||'/bin/zsh'},false);
+      add('host-version','info',{mode:config.hostRoot?'codexhost':'t3-only',version:version(hostVersion?.version)});
     })(),
     (async()=>{if(!config||local){add('remote-executables','not-checked');return;}
       try{const paths=await probeExecutables(config);add('remote-executables',paths.node&&paths.claude?'ok':'unavailable',{nodePathExecutable:paths.node,remoteClaudeExecutable:paths.claude,...(!paths.node||!paths.claude?{next:'远端 node-path 或 remoteClaudeExecutable 已失效。核对实际路径，必要时修改 --remote-node / --remote-claude 对应配置后重新安装插件。'}:{})},true);}

@@ -1,3 +1,4 @@
+import {existsSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
@@ -8,8 +9,17 @@ import {readJobOutput} from './job-output.mjs';
 import {permissionDecision,inside} from './project-environment.mjs';
 
 const fail=(code,message)=>{throw Object.assign(new Error(message),{code});};
+function resolveRgExecutable(){
+  if(process.platform==='win32')return 'rg';
+  const dirs=(process.env.PATH??'').split(path.delimiter).filter(Boolean);
+  for(const dir of [...dirs,'/opt/homebrew/bin','/usr/local/bin']){
+    const candidate=path.join(dir,'rg');
+    if(existsSync(candidate))return candidate;
+  }
+  return 'rg';
+}
 function rg(args,cwd){
-  const child=spawn('rg',args,{cwd,windowsHide:true,stdio:['ignore','pipe','pipe']});let stderr='';
+  const child=spawn(resolveRgExecutable(),args,{cwd,windowsHide:true,stdio:['ignore','pipe','pipe']});let stderr='';
   child.stderr.on('data',b=>stderr=(stderr+b.toString('utf8')).slice(-4096));
   const done=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>code===0||code===1?resolve():reject(new Error('Search failed ('+code+'): '+stderr)));});
   // Enumeration may await filesystem permissions while the process exits.

@@ -38,7 +38,10 @@ function getProjectsRoot(configDir = process.env.CLAUDE_CONFIG_DIR) {
 }
 
 function normalizeWinPath(value) {
-  return typeof value === 'string' ? value.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase() : '';
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (trimmed.startsWith('/')) return trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+  return trimmed.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
 }
 
 function parseJsonLines(text) {

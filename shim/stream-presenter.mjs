@@ -135,18 +135,31 @@ export function parseApprovedWorkspaceCommand(command) {
   return req;
 }
 
+function isWinStylePath(value) {
+  return typeof value === 'string' && (/^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\'));
+}
+
+function pathModFor(cwd, value = '') {
+  if (isWinStylePath(value) || isWinStylePath(cwd)) return path.win32;
+  return process.platform === 'win32' ? path.win32 : path.posix;
+}
+
 function resolveWinPath(cwd, relOrAbs) {
   if (typeof relOrAbs !== 'string' || !relOrAbs.trim()) return null;
   const trimmed = relOrAbs.trim();
-  if (path.win32.isAbsolute(trimmed)) return path.win32.normalize(trimmed);
+  const pmod = pathModFor(cwd, trimmed);
+  if (pmod.isAbsolute(trimmed)) return pmod.normalize(trimmed);
   if (typeof cwd === 'string' && cwd.trim()) {
-    return path.win32.resolve(cwd, trimmed);
+    return pmod.resolve(cwd, trimmed);
   }
   return trimmed;
 }
 
 function normPathKey(p) {
-  return typeof p === 'string' ? path.win32.normalize(p).toLowerCase() : '';
+  if (typeof p !== 'string') return '';
+  const winStyle = isWinStylePath(p) || process.platform === 'win32';
+  const normalized = (winStyle ? path.win32 : path.posix).normalize(p);
+  return winStyle ? normalized.toLowerCase() : normalized;
 }
 
 function compactOneLine(value, maxLen = 72) {
@@ -820,7 +833,7 @@ export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, allow
       const rootPath = typeof data.path === 'string' ? data.path : mapped.absPath;
       const filenames = data.entries.map(e => {
         const label = e.kind === 'directory' ? `${e.name}/` : e.name;
-        return rootPath ? path.win32.join(rootPath, label) : label;
+        return rootPath ? pathModFor(rootPath).join(rootPath, label) : label;
       });
       const displayLines = data.entries.map(e => (e.kind === 'directory' ? `${e.name}/` : e.name));
       if (data.excludedEntries > 0) displayLines.push(`(${data.excludedEntries} excluded)`);
@@ -856,7 +869,7 @@ export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, allow
       if (data.machine) lines.push(`Machine: ${data.machine}`);
       if (data.permissionMode) lines.push(`Permission mode: ${data.permissionMode}`);
       if (Array.isArray(data.instructions) && data.instructions.length > 0) {
-        lines.push(`Rules (${data.instructions.length}): ${data.instructions.map(r => path.win32.basename(r.path ?? '')).filter(Boolean).join(', ')}`);
+        lines.push(`Rules (${data.instructions.length}): ${data.instructions.map(r => pathModFor(r.path ?? '').basename(r.path ?? '')).filter(Boolean).join(', ')}`);
       }
       if (Array.isArray(data.capabilities) && data.capabilities.length > 0) {
         lines.push(`Capabilities: ${data.capabilities.length}`);

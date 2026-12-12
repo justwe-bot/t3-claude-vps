@@ -1,6 +1,6 @@
 """Non-secret installation settings shared by install commands. No account imports."""
 from pathlib import Path, PurePosixPath
-import json, os, re, subprocess
+import json, os, re, subprocess, sys
 
 INSTALLER = Path(__file__).resolve().parent
 # Repository root: local config, transactions and reports live here (git-ignored).
@@ -34,7 +34,14 @@ def validate(value):
         raise ValueError('sshHost must be an SSH alias or user@host, not command options')
     if not value.get('hostRoot') and not value.get('nodeExecutable'):
         raise ValueError('Either hostRoot or nodeExecutable must be set to an absolute local path')
-    for key in ('sshExecutable', 'pwshExecutable', *(['hostRoot'] if 'hostRoot' in value else []), *(['nodeExecutable'] if 'nodeExecutable' in value else [])):
+    local_keys = ['sshExecutable']
+    if sys.platform == 'win32' or ('pwshExecutable' in value and value['pwshExecutable'] is not None):
+        local_keys.append('pwshExecutable')
+    if 'hostRoot' in value:
+        local_keys.append('hostRoot')
+    if 'nodeExecutable' in value:
+        local_keys.append('nodeExecutable')
+    for key in local_keys:
         if not isinstance(value.get(key), str) or not Path(value[key]).is_absolute() or any(c in value[key] for c in '\r\n\0'):
             raise ValueError(key+' must be an absolute local path')
     for key in ('remoteRoot', 'remoteWorkspaceRoot', 'remoteClaudeExecutable', *(['remoteNodeExecutable'] if 'remoteNodeExecutable' in value else [])):

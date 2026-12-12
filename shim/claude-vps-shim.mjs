@@ -738,9 +738,20 @@ function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
+function isWinStylePath(value) {
+  return typeof value === 'string' && (/^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\'));
+}
+
+function isAbsoluteHostPath(value) {
+  return typeof value === 'string' && (isWinStylePath(value) || path.posix.isAbsolute(value));
+}
+
 function sameWinPath(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
-  return path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase();
+  if (isWinStylePath(a) || isWinStylePath(b)) {
+    return path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase();
+  }
+  return path.posix.resolve(a) === path.posix.resolve(b);
 }
 
 export function createMediaPathRemapper({
@@ -765,7 +776,7 @@ export function createMediaPathRemapper({
       for (const [key, entry] of Object.entries(entries)) {
         if (!key.startsWith(prefix)) continue;
         const hashExt = key.slice(prefix.length).toLowerCase();
-        if (typeof entry?.path === 'string' && path.win32.isAbsolute(entry.path)) {
+        if (typeof entry?.path === 'string' && isAbsoluteHostPath(entry.path)) {
           hashMap.set(hashExt, entry.path);
         }
       }
@@ -805,7 +816,7 @@ export function createMediaPathRemapper({
   }
 
   function recordExport(value) {
-    if (!value || typeof value !== 'object' || typeof value.source !== 'string' || !path.win32.isAbsolute(value.source)) return;
+    if (!value || typeof value !== 'object' || typeof value.source !== 'string' || !isAbsoluteHostPath(value.source)) return;
     const files = Array.isArray(value.files) ? value.files : [];
     const saved = [];
     for (const item of files) {
@@ -830,7 +841,7 @@ export function createMediaPathRemapper({
       const m = trimmed.match(BRIDGE_MEDIA_PATH_RE);
       if (m) candidate = hashMap.get(m[1].toLowerCase()) ?? null;
     }
-    if (!candidate || !path.win32.isAbsolute(candidate)) return null;
+    if (!candidate || !isAbsoluteHostPath(candidate)) return null;
     try {
       if (!existsCheck(candidate)) return null;
     } catch {
@@ -845,7 +856,7 @@ export function createMediaPathRemapper({
       const mapped = resolve(vpsPath);
       if (!mapped) return full;
       const posixWin = mapped.replace(/\\/g, '/');
-      return fileScheme ? `file:///${posixWin}` : posixWin;
+      return fileScheme ? (posixWin.startsWith('/') ? `file://${posixWin}` : `file:///${posixWin}`) : posixWin;
     });
   }
 
@@ -1125,9 +1136,19 @@ async function runOfflineSelfTest({ pure = false } = {}) {
     { T3CODE_HOME: 'C:\\Users\\example\\t3 home', CLAUDE_VPS_ATTACHMENT_DIRS: 'D:\\My Attachments' },
     p => sameWinPath(p, spacedPath) || sameWinPath(p, extraAttachPath),
   );
+  const posixSpacedPath = '/Users/example/t3 home/userdata/attachments/screen shot (1).png';
+  const posixExtraAttachPath = '/tmp/my attachments/chart 2.pdf';
+  const foundPosixAttachments = findT3AttachmentPaths(
+    `See "${posixSpacedPath}" and ${posixExtraAttachPath}`,
+    { T3CODE_HOME: '/Users/example/t3 home', CLAUDE_VPS_ATTACHMENT_DIRS: '/tmp/my attachments' },
+    p => sameWinPath(p, posixSpacedPath) || sameWinPath(p, posixExtraAttachPath),
+  );
   const attachmentPathsOk = foundAttachments.length === 2
     && foundAttachments.some(p => sameWinPath(p, spacedPath))
-    && foundAttachments.some(p => sameWinPath(p, extraAttachPath));
+    && foundAttachments.some(p => sameWinPath(p, extraAttachPath))
+    && foundPosixAttachments.length === 2
+    && foundPosixAttachments.some(p => sameWinPath(p, posixSpacedPath))
+    && foundPosixAttachments.some(p => sameWinPath(p, posixExtraAttachPath));
 
   const sampleHash = 'a'.repeat(64);
   const sampleVpsPath = `/home/user/windows-local-work/.bridge-media/s1/${sampleHash}.png`;
@@ -1419,20 +1440,26 @@ function escapeRegexLiteral(text) {
 }
 
 function collectAttachmentRoots(env = process.env) {
-  const t3Home = path.win32.resolve(env?.T3CODE_HOME || path.win32.join(os.homedir(), '.t3'));
-  const roots = [path.win32.join(t3Home, 'userdata', 'attachments')];
+  const winStyle = isWinStylePath(env?.T3CODE_HOME) || (!env?.T3CODE_HOME && process.platform === 'win32');
+  const pmod = winStyle ? path.win32 : path.posix;
+  const home = resolveBaseHome(env);
+  const t3Home = pmod.resolve(env?.T3CODE_HOME || pmod.join(home, '.t3'));
+  const roots = [pmod.join(t3Home, 'userdata', 'attachments')];
   const extraRaw = env?.CLAUDE_VPS_ATTACHMENT_DIRS;
   if (typeof extraRaw === 'string' && extraRaw.trim()) {
-    for (const part of extraRaw.split(';')) {
+    const delim = winStyle || isWinStylePath(extraRaw) ? ';' : path.delimiter;
+    for (const part of extraRaw.split(delim)) {
       const trimmed = part.trim().replace(/^"(.*)"$/, '$1');
-      if (trimmed && path.win32.isAbsolute(trimmed)) {
-        roots.push(path.win32.resolve(trimmed));
+      if (trimmed && isAbsoluteHostPath(trimmed)) {
+        const partMod = isWinStylePath(trimmed) ? path.win32 : path.posix;
+        roots.push(partMod.resolve(trimmed));
       }
     }
   }
   const seen = new Set();
   return roots.filter(root => {
-    const key = root.replace(/[\\/]+$/, '').toLowerCase();
+    const cleaned = root.replace(/[\\/]+$/, '');
+    const key = isWinStylePath(root) ? cleaned.toLowerCase() : cleaned;
     if (!key || seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -1445,25 +1472,35 @@ export function findT3AttachmentPaths(text, env = process.env, existsCheck = exi
   const resolveReal = realpathCheck ?? (existsCheck === existsSync ? p => realpathSync.native(p) : null);
   const candidates = new Set();
   for (const root of roots) {
+    const winRoot = isWinStylePath(root);
+    const pmod = winRoot ? path.win32 : path.posix;
     const cleanRoot = root.replace(/[\\/]+$/, '');
-    const normRoot = cleanRoot.toLowerCase();
+    const normRoot = winRoot ? cleanRoot.toLowerCase() : cleanRoot;
     let realRoot = normRoot;
     if (resolveReal) {
-      try { realRoot = path.win32.resolve(resolveReal(cleanRoot)).replace(/[\\/]+$/, '').toLowerCase(); } catch {}
+      try {
+        const resolvedRoot = pmod.resolve(resolveReal(cleanRoot)).replace(/[\\/]+$/, '');
+        realRoot = winRoot ? resolvedRoot.toLowerCase() : resolvedRoot;
+      } catch {}
     }
-    const rootPattern = cleanRoot.split(/[\\/]+/).map(escapeRegexLiteral).join('[\\\\/]+');
+    const rootPattern = winRoot
+      ? cleanRoot.split(/[\\/]+/).map(escapeRegexLiteral).join('[\\\\/]+')
+      : escapeRegexLiteral(cleanRoot);
+    const sepPattern = winRoot ? '[\\\\/]' : '/';
     const re = new RegExp(
-      `${rootPattern}[\\\\/][^"'` + '`' + `<>|\\r\\n]+?\\.(?:png|jpe?g|webp|gif|pdf)(?=$|[\\s"'` + '`' + `<>|)\\],;])`,
+      `${rootPattern}${sepPattern}[^"'` + '`' + `<>|\\r\\n]+?\\.(?:png|jpe?g|webp|gif|pdf)(?=$|[\\s"'` + '`' + `<>|)\\],;])`,
       'gi',
     );
     let match;
     while ((match = re.exec(text)) !== null) {
-      const resolved = path.win32.resolve(match[0]);
-      if (resolved.toLowerCase().startsWith(normRoot + path.win32.sep) && MEDIA_EXT_RE.test(resolved) && existsCheck(resolved)) {
+      const resolved = pmod.resolve(match[0]);
+      const cmpResolved = winRoot ? resolved.toLowerCase() : resolved;
+      if (cmpResolved.startsWith(normRoot + pmod.sep) && MEDIA_EXT_RE.test(resolved) && existsCheck(resolved)) {
         if (resolveReal) {
           try {
-            const actual = path.win32.resolve(resolveReal(resolved));
-            if (!actual.toLowerCase().startsWith(realRoot + path.win32.sep)) continue;
+            const actual = pmod.resolve(resolveReal(resolved));
+            const cmpActual = winRoot ? actual.toLowerCase() : actual;
+            if (!cmpActual.startsWith(realRoot + pmod.sep)) continue;
             candidates.add(actual);
             continue;
           } catch {
@@ -1866,9 +1903,9 @@ async function main() {
 
   const probeOnly = parsed.zeroTools;
   const cwd = process.cwd();
-  const hasRealDir = path.win32.isAbsolute(cwd) && (await stat(cwd).then(s => s.isDirectory(), () => false));
+  const hasRealDir = path.isAbsolute(cwd) && (await stat(cwd).then(s => s.isDirectory(), () => false));
   if (!probeOnly && !hasRealDir) {
-    throw new Error(`Selected Windows workspace directory does not exist or is not accessible: ${cwd}`);
+    throw new Error(`Selected local workspace directory does not exist or is not accessible: ${cwd}`);
   }
 
   if (!probeOnly) {
@@ -2010,6 +2047,7 @@ async function main() {
     projectContext,
     t3Mcp: Boolean(info && localMcpHub.has('t3-code')),
     client: standaloneClient(process.env, {t3Mcp: Boolean(info && localMcpHub.has('t3-code'))}),
+    clientPlatform: process.platform,
     localMcpServers: info ? localMcpHub.names() : [],
     sdkMcpServers: info ? localMcpHub.sdkNames() : [],
     addedDirs: parsed.addedDirs,

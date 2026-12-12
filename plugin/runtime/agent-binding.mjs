@@ -13,8 +13,8 @@ export function boundAgentArguments(argv,{parentThread,cwd}){
   if(!parent)fail('PARENT_THREAD_REQUIRED','当前会话缺少父线程绑定；请重新打开会话，或显式提供 --parent-thread');
   if(result[0]==='delegate'&&result[1]==='start'&&!result.includes('--help')){
     const selected=optionValue(result,'--cwd');
-    const key=value=>path.win32.resolve(value).replace(/[\\/]+$/,'').toLowerCase();
-    if(selected&&(!path.win32.isAbsolute(selected)||key(selected)!==key(cwd)))fail('PROJECT_MISMATCH','Delegate into the selected project or its explicit managed worktree');
+    const key=value=>{const stripped=path.resolve(value).replace(/[\\/]+$/,'');return process.platform==='win32'?stripped.toLowerCase():stripped;};
+    if(selected&&(!path.isAbsolute(selected)||key(selected)!==key(cwd)))fail('PROJECT_MISMATCH','Delegate into the selected project or its explicit managed worktree');
     if(!selected)result.push('--cwd',cwd);
     if(!explicit)result.push('--parent-thread',parent);
   }

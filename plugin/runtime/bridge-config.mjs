@@ -17,8 +17,10 @@ export function resolveNodeExecutable(config){
 export function validateConfig(value){
   if(value?.schemaVersion!==1)throw new Error('Unsupported bridge configuration version');
   if(typeof value.sshHost!=='string'||!/^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$/.test(value.sshHost))throw new Error('Invalid SSH host alias');
-  if(!value.hostRoot&&!value.nodeExecutable)throw new Error('Either hostRoot or nodeExecutable must be an absolute Windows path');
-  for(const key of ['sshExecutable','pwshExecutable',...(value.hostRoot!==undefined?['hostRoot']:[]),...(value.nodeExecutable!==undefined?['nodeExecutable']:[])])if(typeof value[key]!=='string'||!path.win32.isAbsolute(value[key])||/[\r\n\0]/.test(value[key]))throw new Error(key+' must be an absolute Windows path');
+  if(!value.hostRoot&&!value.nodeExecutable)throw new Error('Either hostRoot or nodeExecutable must be an absolute local path');
+  const requirePwsh=process.platform==='win32';
+  const localKeys=['sshExecutable',...(requirePwsh||(value.pwshExecutable!==undefined&&value.pwshExecutable!==null)?['pwshExecutable']:[]),...(value.hostRoot!==undefined?['hostRoot']:[]),...(value.nodeExecutable!==undefined?['nodeExecutable']:[])];
+  for(const key of localKeys)if(typeof value[key]!=='string'||!path.isAbsolute(value[key])||/[\r\n\0]/.test(value[key]))throw new Error(key+' must be an absolute local path');
   for(const key of ['remoteRoot','remoteWorkspaceRoot','remoteClaudeExecutable'])if(typeof value[key]!=='string'||!value[key].startsWith('/')||value[key]==='/'||value[key].split('/').includes('..')||/[\r\n\0]/.test(value[key]))throw new Error(key+' must be an absolute remote path');
   validateTransportOptions(value);
   return value;

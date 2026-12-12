@@ -29,9 +29,9 @@ export function normalizeNativeBridgeInput(input){
       const dir=path.join(here,'state','input-attachments');fs.mkdirSync(dir,{recursive:true});
       const ext=match[1].split('/')[1];file=path.join(dir,createHash('sha256').update(bytes).digest('hex')+'.'+ext);if(!fs.existsSync(file))fs.writeFileSync(file,bytes,{flag:'wx'});
     }else throw new Error('Unsupported desktop attachment type: '+String(item?.type)+'. It was not silently discarded.');
-    if(typeof file!=='string'||!path.win32.isAbsolute(file)||/["\u0000-\u001f\u007f]/.test(file))throw new Error('Attachment must have an absolute Windows path');
+    if(typeof file!=='string'||!path.isAbsolute(file)||/["\u0000-\u001f\u007f]/.test(file))throw new Error('Attachment must have an absolute local path');
     if(!/\.(png|jpe?g|webp|gif|pdf|mp4|mov|mkv|webm)$/i.test(file))throw new Error('Unsupported attachment type; provide project text through its file path');
-    file=path.win32.normalize(file);
+    file=path.normalize(file);
     const normalized={type:'text',text:'Explicitly attached local file:\n<image path="'+file+'">'};
     attachments.set(normalized,file);return normalized;
   });

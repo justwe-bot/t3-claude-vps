@@ -13,7 +13,13 @@ import {spawn} from 'node:child_process';
 const here=path.dirname(fileURLToPath(import.meta.url));
 const protocol=2,build='durable-launch-v2';
 const descriptor=path.join(here,'runtime-context','job-broker-v2.json');
-const pipe='\\\\.\\pipe\\codexhost-windows-jobs-v2-'+createHash('sha256').update(os.homedir().toLowerCase()+here.toLowerCase()).digest('hex').slice(0,20);
+const brokerHash=createHash('sha256').update(process.platform==='win32'?os.homedir().toLowerCase()+here.toLowerCase():os.homedir()+'\n'+here).digest('hex').slice(0,20);
+function resolveBrokerPipe(){
+  if(process.platform==='win32')return '\\\\.\\pipe\\codexhost-windows-jobs-v2-'+brokerHash;
+  const candidate=path.join(os.tmpdir(),`claude-vps-jobs-v2-${brokerHash}.sock`);
+  return Buffer.byteLength(candidate)<=96?candidate:path.join('/tmp',`cvps-job-${brokerHash.slice(0,16)}.sock`);
+}
+const pipe=resolveBrokerPipe();
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 // Errors carry what is known about delivery: BROKER_UNREACHABLE (never sent),
 // BROKER_REFUSED (answered no) or OUTCOME_UNKNOWN (sent, no answer).
@@ -73,9 +79,13 @@ async function serve(){
       worker.unref();return {accepted:true};
     })().then(value=>socket.end(JSON.stringify({ok:true,...value})+'\n'),error=>socket.end(JSON.stringify({ok:false,error:error.message})+'\n'));});
   });
+  if(process.platform!=='win32')await fs.rm(pipe,{force:true}).catch(()=>{});
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(pipe,resolve);});
+  if(process.platform!=='win32')await fs.chmod(pipe,0o600).catch(()=>{});
   await fs.mkdir(path.dirname(descriptor),{recursive:true});
   const temp=descriptor+'.'+process.pid+'.tmp';await fs.writeFile(temp,JSON.stringify({pipe,token,pid:process.pid,protocol,build}));await replaceFile(temp,descriptor);
+  const cleanupSocket=()=>{if(process.platform!=='win32')void fs.rm(pipe,{force:true}).catch(()=>{});};
+  server.once('close',cleanupSocket);
   const idle=setInterval(()=>{if(jobs.size===0&&Date.now()-lastActivity>15*60*1000){clearInterval(idle);server.close();}},30000);idle.unref();
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){

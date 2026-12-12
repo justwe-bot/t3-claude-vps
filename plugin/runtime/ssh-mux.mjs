@@ -69,9 +69,13 @@ export function muxKeyForConfig(config = {}) {
 export function muxEndpointFor(config = {}, { runtimeContextDir = path.join(here, 'runtime-context') } = {}) {
   const key = muxKeyForConfig(config);
   const descriptor = path.join(runtimeContextDir, `ssh-mux-v2-${key}.json`);
-  const pipe = process.platform === 'win32'
-    ? `\\\\.\\pipe\\claude-vps-ssh-mux-v2-${key}`
-    : path.join(os.tmpdir(), `claude-vps-ssh-mux-v2-${key}.sock`);
+  let pipe;
+  if (process.platform === 'win32') {
+    pipe = `\\\\.\\pipe\\claude-vps-ssh-mux-v2-${key}`;
+  } else {
+    const candidate = path.join(os.tmpdir(), `claude-vps-ssh-mux-v2-${key}.sock`);
+    pipe = Buffer.byteLength(candidate) <= 96 ? candidate : path.join('/tmp', `cvps-mux-${key.slice(0, 16)}.sock`);
+  }
   return { key, descriptor, pipe };
 }
 
@@ -537,6 +541,9 @@ export async function startMuxServer({
     server.once('error', reject);
     server.listen(ep.pipe, resolve);
   });
+  if (process.platform !== 'win32') {
+    await fs.chmod(ep.pipe, 0o600).catch(() => {});
+  }
 
   await fs.mkdir(path.dirname(ep.descriptor), { recursive: true, mode: 0o700 });
   const temp = `${ep.descriptor}.${process.pid}.${randomUUID()}.tmp`;

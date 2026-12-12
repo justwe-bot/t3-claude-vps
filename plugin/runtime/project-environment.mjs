@@ -94,7 +94,7 @@ export async function projectEnvironment(cwd,{home=os.homedir()}={}){
     for(const [event,groups] of Object.entries(s.value.hooks??{})){
       if(!events.has(event)){warnings.push({path:s.path,key:'hooks.'+event,reason:'This native lifecycle event is not available through the bridge'});continue;}
       if(!Array.isArray(groups))error('INVALID_HOOKS','Expected hook groups: '+s.path);
-      for(const group of groups){for(const hook of group.hooks??[]){if(hook.type!=='command'||hook.async||!['powershell','pwsh','bash',undefined].includes(hook.shell)){(unsupportedHooks[event]??=[]).push({matcher:group.matcher??'',source:s.path});warnings.push({path:s.path,key:'hooks.'+event,blocking:true,reason:'Only synchronous command hooks with PowerShell or explicit Bash are supported; matching operations stop rather than skipping this hook'});continue;}if(typeof hook.command!=='string')error('INVALID_HOOK','Missing command: '+s.path);(hooks[event]??=[]).push({...hook,matcher:group.matcher??'',source:s.path});}}
+      for(const group of groups){for(const hook of group.hooks??[]){const supportedShells=process.platform==='win32'?['powershell','pwsh','bash',undefined]:['powershell','pwsh','bash','zsh','sh',undefined];if(hook.type!=='command'||(hook.async!==undefined&&typeof hook.async!=='boolean')||!supportedShells.includes(hook.shell)){(unsupportedHooks[event]??=[]).push({matcher:group.matcher??'',source:s.path});warnings.push({path:s.path,key:'hooks.'+event,blocking:true,reason:'Only command hooks with a supported local shell are supported; matching operations stop rather than skipping this hook'});continue;}if(typeof hook.command!=='string')error('INVALID_HOOK','Missing command: '+s.path);(hooks[event]??=[]).push({...hook,matcher:group.matcher??'',source:s.path});}}
     }
   }
   for(const c of capabilities.values())for(const key of ['allowed-tools','model','context','agent','hooks','memory','isolation','permissionMode','tools','disallowedTools'])if(c.metadata[key]!==undefined)warnings.push({path:c.path,key,blocking:key!=='model',reason:key==='model'?'The native model preference is not automatically applied by the bridge.':'This execution/permission option is not implemented; invocation stops rather than silently dropping it. Use explicit supported local execution/delegation.'});
@@ -330,15 +330,44 @@ export function permissionDecision(environment,request,mode='default'){
   if(mode==='acceptEdits'&&['Write','Edit'].includes(op.tool))return {decision:'allow',reason:'Native acceptEdits mode'};
   return {decision:'inherit',reason:'Use the native Claude approval mode'};
 }
+function matchesHookMatcher(matcher,target){
+  if(!matcher||matcher==='*')return true;
+  try{return new RegExp(matcher).test(target);}catch{return matcher===target;}
+}
 export async function runHooks(environment,event,payload){
   if(environment.disableAllHooks)return [];
-  const unsupported=(environment.unsupportedHooks?.[event]??[]).find(hook=>!hook.matcher||new RegExp(hook.matcher).test(payload.tool_name??payload.source??''));
+  const target=payload.tool_name??payload.source??'';
+  const unsupported=(environment.unsupportedHooks?.[event]??[]).find(hook=>matchesHookMatcher(hook.matcher,target));
   if(unsupported)error('HOOK_UNSUPPORTED','A matching '+event+' hook in '+unsupported.source+' requires unsupported execution semantics; it was not silently skipped');
-  const results=[];for(const hook of environment.hooks[event]??[]){if(hook.matcher&&!new RegExp(hook.matcher).test(payload.tool_name??payload.source??''))continue;
-    const shell=hook.shell==='bash'?'bash':getBridgeConfig().pwshExecutable;
+  const results=[];for(const hook of environment.hooks[event]??[]){if(!matchesHookMatcher(hook.matcher,target))continue;
     const command=hook.command.replaceAll('$CLAUDE_PROJECT_DIR',environment.cwd).replaceAll('${CLAUDE_PROJECT_DIR}',environment.cwd);
-    const args=hook.shell==='bash'?['-c',command]:['-NoLogo','-NoProfile','-NonInteractive','-Command',command];
+    const isWin=process.platform==='win32';
+    const defaultPosixShell=process.platform==='darwin'?'/bin/zsh':'/bin/bash';
+    let shell,args;
+    if(hook.shell==='bash'||hook.shell==='zsh'||hook.shell==='sh'){
+      shell=hook.shell;args=['-c',command];
+    }else if(!isWin&&!hook.shell){
+      shell=defaultPosixShell;args=['-lc',command];
+    }else{
+      shell=getBridgeConfig().pwshExecutable;
+      if(!shell)error('HOOK_UNSUPPORTED','PowerShell hook requires pwshExecutable to be configured: '+hook.source);
+      args=['-NoLogo','-NoProfile','-NonInteractive','-Command',command];
+    }
     const env={...process.env,...environment.env,CLAUDE_PROJECT_DIR:environment.cwd};for(const key of Object.keys(env))if(sensitive.test(key)&&key!=='CLAUDE_PROJECT_DIR')delete env[key];
+    const stdinPayload=JSON.stringify({...payload,cwd:environment.cwd,hook_event_name:event});
+    const timeoutMs=Math.min(120000,Math.max(1000,(hook.timeout??30)*1000));
+    if(hook.async===true){
+      const child=spawnOwnedProcess(shell,args,{cwd:environment.cwd,env,windowsHide:true,stdio:['pipe','ignore','ignore']});
+      const timer=setTimeout(()=>{void stopProcessTree(child).catch(()=>{});},timeoutMs);
+      timer.unref();
+      const cleanup=()=>clearTimeout(timer);
+      child.once('error',cleanup);
+      child.once('close',cleanup);
+      child.stdin.on('error',()=>{});
+      child.stdin.end(stdinPayload);
+      child.unref();
+      continue;
+    }
     const result=await new Promise((resolve,reject)=>{
       const child=spawnOwnedProcess(shell,args,{cwd:environment.cwd,env,windowsHide:true,stdio:['pipe','pipe','pipe']});
       let settled=false,stopping=false,totalBytes=0,stdoutBytes=0,stderr=Buffer.alloc(0);const stdout=[];
@@ -350,7 +379,7 @@ export async function runHooks(environment,event,payload){
           finish(Object.assign(new Error(message),{code}));
         },e=>finish(Object.assign(new Error(message+'; process-tree termination was not confirmed: '+e.message,{cause:e}),{code:'HOOK_TERMINATION_UNCONFIRMED'})));
       };
-      const timeout=setTimeout(()=>stop('HOOK_TIMEOUT','Hook timeout: '+hook.source),Math.min(120000,Math.max(1000,(hook.timeout??30)*1000)));
+      const timeout=setTimeout(()=>stop('HOOK_TIMEOUT','Hook timeout: '+hook.source),timeoutMs);
       function output(bytes,isError){
         if(stopping||settled)return;const buffer=Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes);totalBytes+=buffer.length;
         if(totalBytes>maxText){stop('HOOK_OUTPUT_LIMIT','Hook output exceeds 512 KiB: '+hook.source);return;}
@@ -359,7 +388,7 @@ export async function runHooks(environment,event,payload){
       child.stdout.on('data',b=>output(b,false));child.stderr.on('data',b=>output(b,true));
       child.on('error',e=>{if(!stopping)finish(e);});
       child.on('close',code=>{if(!stopping)finish(null,{code,stdout:Buffer.concat(stdout,stdoutBytes).toString('utf8'),stderr:stderr.toString('utf8')});});
-      child.stdin.on('error',()=>{});child.stdin.end(JSON.stringify({...payload,cwd:environment.cwd,hook_event_name:event}));
+      child.stdin.on('error',()=>{});child.stdin.end(stdinPayload);
     });
     if(result.code===2)error('HOOK_BLOCKED',result.stderr||result.stdout||'Blocked by '+hook.source);
     if(result.code!==0)error('HOOK_FAILED','Hook failed in '+hook.source+': '+result.stderr);

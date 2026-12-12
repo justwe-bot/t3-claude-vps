@@ -1,6 +1,6 @@
 """Create explicit non-secret settings; inspect the chosen SSH host read-only."""
 from pathlib import Path
-import argparse,json,shutil,os,subprocess
+import argparse,json,shutil,os,subprocess,sys
 from bridge_config import SOURCE,validate,remote_python
 
 def resolve_node(explicit=None):
@@ -24,8 +24,9 @@ def main():
         host_fields['hostRoot']=str(host.resolve())
         if a.node_executable:host_fields['nodeExecutable']=resolve_node(a.node_executable)
     ssh=shutil.which(a.ssh_executable or 'ssh');pwsh=shutil.which('pwsh')
-    if not ssh or not pwsh:raise RuntimeError('OpenSSH client and PowerShell 7 must be available on PATH')
-    config={'schemaVersion':1,'sshHost':a.ssh_host,**host_fields,'sshExecutable':ssh,'pwshExecutable':pwsh,'remoteRoot':a.remote_root or '/pending','remoteWorkspaceRoot':a.remote_workspace_root or '/pending','remoteClaudeExecutable':a.remote_claude or '/pending','legacy':{'enabled':False}}
+    if not ssh:raise RuntimeError('OpenSSH client must be available on PATH')
+    if sys.platform=='win32' and not pwsh:raise RuntimeError('OpenSSH client and PowerShell 7 must be available on PATH')
+    config={'schemaVersion':1,'sshHost':a.ssh_host,**host_fields,'sshExecutable':ssh,**({'pwshExecutable':pwsh} if pwsh else {}),'remoteRoot':a.remote_root or '/pending','remoteWorkspaceRoot':a.remote_workspace_root or '/pending','remoteClaudeExecutable':a.remote_claude or '/pending','legacy':{'enabled':False}}
     if hasattr(a,'ssh_routes'):config['sshRoutes']=a.ssh_routes
     validate(config)
     ssh_check=subprocess.run([ssh,'-V'],capture_output=True,text=True,check=True,timeout=10)

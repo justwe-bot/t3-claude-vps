@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ const execFileAsync = promisify(execFile);
 const shimSourceDir = path.dirname(fileURLToPath(import.meta.url));
 const VERSION_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
-export const SHIM_NAME = 'claude-vps-shim.exe';
+export const SHIM_NAME = process.platform === 'win32' ? 'claude-vps-shim.exe' : 'claude-vps-shim';
 export const NODE_PATH_NAME = 'node-path.txt';
 export const VERSION_CACHE_NAME = 'vps-version-cache.json';
 export const CONSUMERS_NAME = 'consumers.json';
@@ -33,8 +33,9 @@ export function defaultShimDir(env = process.env) {
 }
 
 export function normalizePath(value) {
-  try { return realpathSync.native(value).toLowerCase(); } catch {}
-  return path.normalize(value).toLowerCase();
+  let resolved;
+  try { resolved = realpathSync.native(value); } catch { resolved = path.normalize(value); }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 export async function readOptional(file) {
@@ -61,10 +62,13 @@ export async function cleanupRetiredExeFiles(dir, exeBaseName = SHIM_NAME) {
   }
 }
 
-export async function writeAtomic(file, payload, expected) {
+export async function writeAtomic(file, payload, expected, { mode } = {}) {
   const staging = `${file}.${randomUUID()}.tmp`;
   try {
     await writeFile(staging, payload, { flag: 'wx' });
+    if (mode !== undefined && process.platform !== 'win32') {
+      await chmod(staging, mode);
+    }
     const current = await readOptional(file);
     const matches = expected === null ? current === null : current?.equals(expected);
     if (!matches) throw new Error(`文件已被另一进程修改，请重试。${file}`);
@@ -114,6 +118,62 @@ export async function rollbackFiles(changes, error) {
     throw new Error(`${error.message}\n文件回滚未完成：\n${failures.join('\n')}`);
   }
   throw error;
+}
+
+export function buildPosixShimScript() {
+  const script = [
+    '#!/bin/sh',
+    'set -eu',
+    'SELF="$0"',
+    'while [ -L "$SELF" ]; do',
+    '  LINK="$(readlink "$SELF")"',
+    '  case "$LINK" in',
+    '    /*) SELF="$LINK" ;;',
+    '    *) SELF="$(dirname -- "$SELF")/$LINK" ;;',
+    '  esac',
+    'done',
+    'DIR="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)"',
+    'SCRIPT="$DIR/claude-vps-shim.mjs"',
+    'if [ ! -f "$SCRIPT" ]; then',
+    '  echo "Claude VPS Shim script not found: $SCRIPT" >&2',
+    '  exit 1',
+    'fi',
+    'resolve_node() {',
+    '  if [ -n "${CLAUDE_VPS_NODE:-}" ] && [ -x "$CLAUDE_VPS_NODE" ]; then',
+    '    printf \'%s\\n\' "$CLAUDE_VPS_NODE"',
+    '    return 0',
+    '  fi',
+    '  if [ -f "$DIR/node-path.txt" ]; then',
+    '    PINNED="$(tr -d \'\\r\\n\' < "$DIR/node-path.txt" 2>/dev/null || true)"',
+    '    case "$PINNED" in',
+    '      /*)',
+    '        if [ -x "$PINNED" ]; then',
+    '          printf \'%s\\n\' "$PINNED"',
+    '          return 0',
+    '        fi',
+    '        ;;',
+    '    esac',
+    '  fi',
+    '  for CANDIDATE in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node; do',
+    '    if [ -n "$CANDIDATE" ] && [ -x "$CANDIDATE" ]; then',
+    '      MAJOR="$("$CANDIDATE" -p "process.versions.node.split(\'.\')[0]" 2>/dev/null || echo 0)"',
+    '      if [ "${MAJOR:-0}" -ge 24 ] 2>/dev/null; then',
+    '        printf \'%s\\n\' "$CANDIDATE"',
+    '        return 0',
+    '      fi',
+    '    fi',
+    '  done',
+    '  return 1',
+    '}',
+    'NODE_BIN="$(resolve_node || true)"',
+    'if [ -z "$NODE_BIN" ]; then',
+    '  echo "Node.js 24+ executable not found. Run node shim/manage-shim.mjs install with Node.js 24+." >&2',
+    '  exit 1',
+    'fi',
+    'exec "$NODE_BIN" "$SCRIPT" "$@"',
+    '',
+  ].join('\n');
+  return Buffer.from(script, 'utf8');
 }
 
 export function findCsc() {
@@ -285,11 +345,19 @@ export async function installShim({ shimDir = defaultShimDir(), offline = false 
       await writeFile(path.join(stagingDir, NODE_PATH_NAME), nodePathPayload);
       const nodePathAsset = { target: path.join(installDir, NODE_PATH_NAME), payload: nodePathPayload };
 
-      const csc = findCsc();
-      const csSource = path.join(shimSourceDir, 'claude-vps-shim.cs');
       const stagedExe = path.join(stagingDir, SHIM_NAME);
-      await execFileAsync(csc, ['/nologo', '/optimize+', '/target:exe', `/out:${stagedExe}`, csSource], { windowsHide: true });
-      const executable = { target: exePath, payload: await readFile(stagedExe) };
+      let executable;
+      if (process.platform === 'win32') {
+        const csc = findCsc();
+        const csSource = path.join(shimSourceDir, 'claude-vps-shim.cs');
+        await execFileAsync(csc, ['/nologo', '/optimize+', '/target:exe', `/out:${stagedExe}`, csSource], { windowsHide: true });
+        executable = { target: exePath, payload: await readFile(stagedExe) };
+      } else {
+        const posixPayload = buildPosixShimScript();
+        await writeFile(stagedExe, posixPayload, { mode: 0o755 });
+        await chmod(stagedExe, 0o755);
+        executable = { target: exePath, payload: posixPayload, mode: 0o755 };
+      }
       const stagedFiles = [...scriptFiles, nodePathAsset, executable];
 
       // Self-test staged layout before touching live files.
@@ -309,8 +377,13 @@ export async function installShim({ shimDir = defaultShimDir(), offline = false 
 
       for (const item of stagedFiles) {
         const before = item.before;
-        if (before?.equals(item.payload)) continue;
-        await writeAtomic(item.target, item.payload, before);
+        if (before?.equals(item.payload)) {
+          if (item.mode !== undefined && process.platform !== 'win32') {
+            await chmod(item.target, item.mode);
+          }
+          continue;
+        }
+        await writeAtomic(item.target, item.payload, before, { mode: item.mode });
         changes.push({ file: item.target, before, after: item.payload });
       }
 
@@ -748,8 +821,8 @@ async function main() {
     if (!report.ok) process.exitCode = 1;
     return;
   }
-  if (process.platform !== 'win32' || Number(process.versions.node.split('.')[0]) < 24) {
-    throw new Error('此工具需要 Windows 和 Node.js 24 或更新版本。');
+  if (Number(process.versions.node.split('.')[0]) < 24) {
+    throw new Error('此工具需要 Node.js 24 或更新版本。');
   }
 
   const shimDir = values['shim-dir'] ?? defaultShimDir();
@@ -774,7 +847,7 @@ async function main() {
   console.log(`已清理中立 Shim 目录中的托管文件（${result.removed.length} 项）：${result.installDir}`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
+if (process.argv[1] && normalizePath(path.resolve(process.argv[1])) === normalizePath(fileURLToPath(import.meta.url))) {
   try {
     await main();
   } catch (error) {

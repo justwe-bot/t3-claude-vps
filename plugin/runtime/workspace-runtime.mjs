@@ -28,7 +28,12 @@ import {mcpRequest} from './mcp-runtime.mjs';
 const exec = promisify(execFile);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const state = path.join(here, 'state');
-const pwsh = getBridgeConfig().pwshExecutable;
+const isWin = process.platform === 'win32';
+const pwsh = getBridgeConfig().pwshExecutable ?? null;
+function resolveLocalShell() {
+  if (isWin) return pwsh;
+  return process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash';
+}
 const hash = value => createHash('sha256').update(value).digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 export function fail(code, message) { throw Object.assign(new Error(message), { code }); }
@@ -134,16 +139,20 @@ async function loadMachineId() {
   return cachedMachineId;
 }
 export async function projectInfo(cwd) {
-  if (!path.win32.isAbsolute(cwd)) fail('INVALID_PROJECT', 'Select an absolute Windows project directory');
-  const real = await fs.realpath(cwd).catch(() => fail('PROJECT_MISSING', 'The selected Windows project does not exist'));
-  if (!(await fs.stat(real)).isDirectory()) fail('INVALID_PROJECT', 'The selected Windows project is not a directory');
+  if (!path.isAbsolute(cwd)) fail('INVALID_PROJECT', 'Select an absolute local project directory');
+  const real = await fs.realpath(cwd).catch(() => fail('PROJECT_MISSING', 'The selected local project does not exist'));
+  if (!(await fs.stat(real)).isDirectory()) fail('INVALID_PROJECT', 'The selected local project is not a directory');
   const machineId = await loadMachineId();
-  const key = real.replace(/[\\/]+$/, '').toLowerCase();
+  const normKey = value => {
+    const stripped = value.length > 1 ? value.replace(/[\\/]+$/, '') : value;
+    return isWin ? stripped.toLowerCase() : stripped;
+  };
+  const key = normKey(real);
   const projectId = hash(machineId + '\n' + key);
   const worktree = await detectGitWorktree(real);
-  const lockKey = (worktree.worktreeRoot ?? real).replace(/[\\/]+$/, '').toLowerCase();
+  const lockKey = normKey(worktree.worktreeRoot ?? real);
   const writerId = lockKey === key ? projectId : hash(machineId + '\n' + lockKey);
-  return { machineId, machine: os.hostname(), projectId, writerId, worktree, cwd: real, key, name: path.basename(real) };
+  return { machineId, machine: os.hostname(), platform: process.platform, projectId, writerId, worktree, cwd: real, key, name: path.basename(real) };
 }
 export async function verifyProject(cwd, expected) {
   const actual = await projectInfo(cwd);
@@ -303,7 +312,7 @@ async function startJob(info,ctx,request,signal,preloadedEnvironment=null) {
   const environment=preloadedEnvironment??await projectEnvironment(info.cwd);
   const workingDirectory=await projectPath(info,request.workingDirectory??'.');
   const spec={project:info,sessionId:ctx.sessionId,parentThread:ctx.parentThread,turnId:ctx.turnId,requestId:id,script:request.script,executable:request.executable,args:request.args,artifacts:request.artifacts ?? [],workingDirectory,environment:environment.env};
-  if (!(typeof spec.script==='string' && spec.script.length) && !(typeof spec.executable==='string' && Array.isArray(spec.args) && spec.args.every(x=>typeof x==='string'))) fail('INVALID_COMMAND','run requires a PowerShell script or executable and string args');
+  if (!(typeof spec.script==='string' && spec.script.length) && !(typeof spec.executable==='string' && Array.isArray(spec.args) && spec.args.every(x=>typeof x==='string'))) fail('INVALID_COMMAND','run requires a shell script or executable and string args');
   // Session/turn ownership is retained on the job, but reconnecting does not
   // change the identity of the command or cause it to run a second time.
   const fingerprint=hash(JSON.stringify({projectId:info.projectId,requestId:id,script:spec.script,executable:spec.executable,args:spec.args,artifacts:spec.artifacts,...(request.workingDirectory?{workingDirectory}:{} )}));
@@ -365,11 +374,17 @@ async function runJob(directory){
   }
   try{
   const out=boundedLog(path.join(directory,'stdout.log')),err=boundedLog(path.join(directory,'stderr.log'));
-  const args=spec.script ? ['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $LASTEXITCODE=0; trap { [Console]::Error.WriteLine($_.ToString()); exit 1 };\n"+spec.script+"\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",'utf16le').toString('base64')] : spec.args;
+  const shellExe=spec.script?resolveLocalShell():spec.executable;
+  if(spec.script&&!shellExe)fail('SHELL_UNAVAILABLE','Local shell executable is not configured');
+  const args=spec.script
+    ? (isWin
+      ? ['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $LASTEXITCODE=0; trap { [Console]::Error.WriteLine($_.ToString()); exit 1 };\n"+spec.script+"\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",'utf16le').toString('base64')]
+      : ['-lc',spec.script])
+    : spec.args;
   // Record launch intent before spawn. A crashed runner with no intent for its
   // lease token could not have started any command protected by that lease.
   await fs.writeFile(path.join(directory,'command-launch-'+status.runnerToken),'',{flag:'wx',flush:true});
-  child=spawnOwnedProcess(spec.script?pwsh:spec.executable,args,{cwd:spec.workingDirectory??info.cwd,windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...cleanEnv(),...spec.environment}});
+  child=spawnOwnedProcess(shellExe,args,{cwd:spec.workingDirectory??info.cwd,windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...cleanEnv(),...spec.environment}});
   let logError;const logDone=Promise.all([finished(out),finished(err)]).catch(async e=>{logError=e;await terminate('log-failure');});
   child.stdout.pipe(out);child.stderr.pipe(err);
   let killPending=false;

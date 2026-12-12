@@ -52,6 +52,10 @@ function killProcessTree(child) {
   if (!child || child.exitCode !== null) return;
   if (process.platform === 'win32' && child.pid) {
     execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
+  } else if (child.pid) {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {
+      try { child.kill('SIGKILL'); } catch {}
+    }
   } else {
     try { child.kill(); } catch {}
   }
@@ -540,6 +544,7 @@ export class LocalStdioMcpClient {
         cwd: spawnCwd,
         env: spawnEnv,
         windowsHide: true,
+        detached: process.platform !== 'win32',
         shell: useShell,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
