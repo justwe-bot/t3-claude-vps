@@ -53,7 +53,15 @@ export function validateRoutes(routes){
     if(p?.type==='cloudflared'){
       if(Object.keys(p).some(k=>!['type','hostname','executable'].includes(k))||!validHost(p.hostname)||net.isIP(p.hostname))throw Error('Invalid cloudflared hostname');
       if(p.executable!==undefined){
-        if(typeof p.executable!=='string'||!/^[A-Za-z]:[\\/]/.test(p.executable)||p.executable.slice(2).includes(':')||p.executable.split(/[\\/]/).includes('..')||!p.executable.toLowerCase().endsWith('.exe'))throw Error('Invalid cloudflared executable');
+        const isWinPath=typeof p.executable==='string'&&/^[A-Za-z]:[\\/]/.test(p.executable);
+        const isPosixPath=process.platform!=='win32'&&typeof p.executable==='string'&&p.executable.startsWith('/');
+        if(
+          typeof p.executable!=='string'
+          ||p.executable.split(/[\\/]/).includes('..')
+          ||(!isWinPath&&!isPosixPath)
+          ||(isWinPath&&(p.executable.slice(2).includes(':')||!p.executable.toLowerCase().endsWith('.exe')))
+          ||(isPosixPath&&!/\/cloudflared$/.test(p.executable))
+        )throw Error('Invalid cloudflared executable');
         commandPath(p.executable);
       }
     }else if(!p||Object.keys(p).length!==3||p.type!=='socks5'||!validHost(p.host)||!Number.isInteger(p.port)||p.port<1||p.port>65535)throw Error('Invalid SOCKS5 route');
@@ -70,10 +78,16 @@ function commandPath(file){
 
 function findCloudflared(explicit){
   const env=process.env;
+  const isWin=process.platform==='win32';
+  const binName=isWin?'cloudflared.exe':'cloudflared';
   const dirs=(env.PATH??'').split(path.delimiter).map(v=>v.replace(/^"(.*)"$/,'$1')).filter(v=>path.isAbsolute(v));
-  for(const base of [env.ProgramFiles,env['ProgramFiles(x86)']])if(base)dirs.push(path.join(base,'cloudflared'));
-  if(env.LOCALAPPDATA)dirs.push(path.join(env.LOCALAPPDATA,'Microsoft','WinGet','Links'));
-  for(const file of explicit?[explicit]:dirs.map(dir=>path.join(dir,'cloudflared.exe'))){
+  if(isWin){
+    for(const base of [env.ProgramFiles,env['ProgramFiles(x86)']])if(base)dirs.push(path.join(base,'cloudflared'));
+    if(env.LOCALAPPDATA)dirs.push(path.join(env.LOCALAPPDATA,'Microsoft','WinGet','Links'));
+  }else{
+    for(const dir of ['/opt/homebrew/bin','/usr/local/bin','/usr/bin'])if(!dirs.includes(dir))dirs.push(dir);
+  }
+  for(const file of explicit?[explicit]:dirs.map(dir=>path.join(dir,binName))){
     try{if(statSync(file).isFile()){const resolved=realpathSync(file);commandPath(resolved);return resolved;}}catch{}
   }
   throw Object.assign(Error('cloudflared executable unavailable'),{code:'ROUTE_HELPER_UNAVAILABLE'});
