@@ -24,7 +24,8 @@ const MAX_MUX_SOCKETS = 64;
 const MAX_PREAUTH_BYTES = 16 * 1024;
 const MAX_POSTAUTH_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_SOCKET_BACKLOG_BYTES = 8 * 1024 * 1024;
-const MAX_PENDING_LINES = 256;
+const MAX_PENDING_LINES = 1024;
+const STDIN_CHUNK_BYTES = 512 * 1024;
 const NONCE_RE = /^[a-f0-9]{32,64}$/;
 const HEX_RE = /^[a-f0-9]+$/i;
 const WINDOWS_POWERSHELL = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -736,8 +737,43 @@ export async function openMuxChannel(config, remoteCmd, {
           return;
         }
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        writeJsonLine(socket, { type: 'stdin', b64: buf.toString('base64') });
-        callback();
+        if (!buf.length) {
+          callback();
+          return;
+        }
+        let offset = 0;
+        const pump = () => {
+          while (offset < buf.length) {
+            if (exited || pendingExit || socket.destroyed) {
+              callback();
+              return;
+            }
+            const end = Math.min(offset + STDIN_CHUNK_BYTES, buf.length);
+            const slice = offset === 0 && end === buf.length ? buf : buf.subarray(offset, end);
+            offset = end;
+            let ok = false;
+            try {
+              ok = socket.write(`${JSON.stringify({ type: 'stdin', b64: slice.toString('base64') })}\n`);
+            } catch {
+              callback();
+              return;
+            }
+            if (!ok && offset < buf.length) {
+              const onReady = () => {
+                socket.off('drain', onReady);
+                socket.off('close', onReady);
+                socket.off('error', onReady);
+                pump();
+              };
+              socket.once('drain', onReady);
+              socket.once('close', onReady);
+              socket.once('error', onReady);
+              return;
+            }
+          }
+          callback();
+        };
+        pump();
       },
       final(callback) {
         if (!exited && !pendingExit && !socket.destroyed) {
