@@ -105,7 +105,7 @@ export class SshRoutes{
   }
   args(command,{connectTimeout=12,keepAlive=false}={}){
     const args=['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout='+connectTimeout];
-    if(keepAlive)args.push('-o','ServerAliveInterval=10','-o','ServerAliveCountMax=2');
+    if(keepAlive)args.push('-o','ServerAliveInterval=15','-o','ServerAliveCountMax=4');
     if(this.current.proxy?.type==='cloudflared'){
       const {executable,hostname}=this.current.proxy;
       args.push('-o','ProxyCommand='+commandPath(this.locateCloudflared(executable))+' access ssh --hostname '+hostname);

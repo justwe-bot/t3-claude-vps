@@ -348,7 +348,7 @@ async function startJob(info,ctx,request,signal,preloadedEnvironment=null) {
   do {result=await jobStatus(directory);if(!['starting','queued','running'].includes(result.status)||Date.now()>=deadline)break;await sleep(150);}while(true);
   return {...result,requestId:id,reused:!created};
 }
-function cleanEnv(){const env={...process.env};for(const key of Object.keys(env))if(/^CODEXHOST_RUNTIME_|^ANTHROPIC_|^CLAUDE_CODE_OAUTH_TOKEN$/.test(key))delete env[key];return env;}
+function cleanEnv(){const env={...process.env};for(const key of Object.keys(env))if(/^CODEXHOST_RUNTIME_|^ANTHROPIC_|^CLAUDE_CODE_OAUTH_TOKEN$|^T3CODE_/i.test(key))delete env[key];return env;}
 async function runJob(directory){
   const spec=await json(path.join(directory,'request.json'));
   const info=await verifyProject(spec.project.cwd,spec.project.projectId);
@@ -367,13 +367,12 @@ async function runJob(directory){
     isCancelled:()=>fs.access(path.join(directory,'cancel')).then(()=>true,()=>false),
     onWait:async()=>{if(!queued){queued=true;await atomic(path.join(directory,'status.json'),{...status,status:'queued',reason:'Waiting for the current project writer'});}}
   });}catch(e){clearInterval(beat);if(e.code==='CANCELLED'){await atomic(path.join(directory,'status.json'),{...status,status:'cancelled',completedAt:new Date().toISOString()});return;}throw e;}
-  let child,ending,termination,terminationReason,terminationConfirmed=false,terminationError,processFinished=false;
+  let child,ending,termination,terminationReason,terminationConfirmed=false,terminationError,processFinished=false,out,err,poll;
   function terminate(reason){
     if(termination)return termination;terminationReason=reason;
     termination=stopProcessTree(child).then(killed=>{terminationConfirmed=killed;},e=>{terminationError=e;});return termination;
   }
   try{
-  const out=boundedLog(path.join(directory,'stdout.log')),err=boundedLog(path.join(directory,'stderr.log'));
   const shellExe=spec.script?resolveLocalShell():spec.executable;
   if(spec.script&&!shellExe)fail('SHELL_UNAVAILABLE','Local shell executable is not configured');
   const args=spec.script
@@ -384,15 +383,16 @@ async function runJob(directory){
   // Record launch intent before spawn. A crashed runner with no intent for its
   // lease token could not have started any command protected by that lease.
   await fs.writeFile(path.join(directory,'command-launch-'+status.runnerToken),'',{flag:'wx',flush:true});
+  out=boundedLog(path.join(directory,'stdout.log'));err=boundedLog(path.join(directory,'stderr.log'));
+  let logError;const logDone=Promise.all([finished(out),finished(err)]).catch(async e=>{logError=e;if(child)await terminate('log-failure');});
   child=spawnOwnedProcess(shellExe,args,{cwd:spec.workingDirectory??info.cwd,windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...cleanEnv(),...spec.environment}});
-  let logError;const logDone=Promise.all([finished(out),finished(err)]).catch(async e=>{logError=e;await terminate('log-failure');});
   child.stdout.pipe(out);child.stderr.pipe(err);
   let killPending=false;
   ending=new Promise(resolve=>{child.once('error',e=>resolve({code:-1,error:e.message}));child.once('close',(code,signal)=>{processFinished=true;resolve({code,signal});});});
   status.childPid=child.pid;
   await atomic(path.join(directory,'status.json'),status);
-  const poll=setInterval(async()=>{if(killPending)return;try{await fs.access(path.join(directory,'cancel'));}catch{return;}killPending=true;await terminate('cancel');},150);
-  const result=await ending;clearInterval(poll);clearInterval(beat);
+  poll=setInterval(async()=>{if(killPending)return;try{await fs.access(path.join(directory,'cancel'));}catch{return;}killPending=true;await terminate('cancel');},150);
+  const result=await ending;clearInterval(poll);poll=null;clearInterval(beat);
   await logDone;await termination;
   status={...status,status:terminationReason==='cancel'&&terminationConfirmed?'cancelled':result.code===0&&!logError?'succeeded':'failed',exitCode:result.code,completedAt:new Date().toISOString(),logRetention:{stdout:out.stats(),stderr:err.stats()},...(terminationError?{cancellationWarning:'Process-tree termination was not confirmed: '+terminationError.message}:{}),...(result.error||logError?{error:result.error??logError.message}:{})};
   if(status.status==='succeeded'){
@@ -401,8 +401,11 @@ async function runJob(directory){
   }
   await atomic(path.join(directory,'status.json'),status);
   }finally{
+    clearInterval(poll);
     clearInterval(beat);
     if(child&&!processFinished){await terminate('runner-failure');if(terminationConfirmed){let timer;try{await Promise.race([ending,new Promise(resolve=>timer=setTimeout(resolve,10000))]);}finally{clearTimeout(timer);}}}
+    for(const stream of [out,err]){if(stream&&!stream.closed&&!stream.destroyed)stream.destroy();}
+    await Promise.all([out,err].filter(Boolean).map(stream=>finished(stream).catch(()=>{})));
     // Retain uncertain ownership; a dead runner is not proof its children stopped.
     if(!child||processFinished||(!child.pid&&child.exitCode!==null))await lease.release();
   }

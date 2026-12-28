@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 // Keep the file stable so byte cursors remain valid while the job is running.
 export function boundedLog(file){
   let handle,size=0,failed=false;
+  const closeHandle=()=>{const current=handle;handle=null;return current?current.close():Promise.resolve();};
   const stream=new Writable({highWaterMark:64*1024,
     construct(callback){fs.open(file,'w').then(h=>{handle=h;callback();},callback);},
     write(chunk,encoding,callback){void(async()=>{
@@ -14,8 +15,8 @@ export function boundedLog(file){
         size+=count;bytes=bytes.subarray(count);
       }
     })().then(()=>callback(),error=>{failed=true;callback(error);});},
-    final(callback){Promise.resolve(handle?.close()).then(()=>{handle=null;callback();},callback);},
-    destroy(error,callback){if(error)failed=true;Promise.resolve(handle?.close()).then(()=>{handle=null;callback(error);},callback);}
+    final(callback){closeHandle().then(()=>callback(),callback);},
+    destroy(error,callback){if(error)failed=true;closeHandle().then(()=>callback(error),closeError=>callback(error??closeError));}
   });
   stream.stats=()=>({mode:'complete-file',bytes:size,segments:1,rotations:0,truncated:failed});return stream;
 }

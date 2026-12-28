@@ -53,23 +53,23 @@ export async function searchWorkspace({state,info,environment,mode,root},request
     if(permissionDecision(environment,{action:'search',path:metadata.path},mode).decision==='deny')fail('PERMISSION_DENIED','Search permission changed');
   }else{
     if(typeof request.pattern!=='string'||/[\r\n\0]/.test(request.pattern))fail('INVALID_ARGUMENT','search requires a single-line literal pattern');
+    const direct=(await fs.stat(root)).isFile();
+    const rootDecision=permissionDecision(environment,{action:'search',path:root},mode);
     await fs.mkdir(directory,{recursive:true});
     const patternFile=path.join(directory,'pattern.txt');await fs.writeFile(patternFile,request.pattern+'\n',{flag:'wx'});
     const writer=boundedLog(path.join(directory,'stdout.log'));let writeError;
     const drained=finished(writer).catch(e=>{writeError=e;});
     let active;
     writer.on('error',()=>active?.kill());
-    const skipped={denied:0,approvalRequired:0,outsideProject:0};let searchedFiles=0,batch=[],chars=0;
-    const flush=async()=>{
-      if(!batch.length)return;if(writeError)throw writeError;
-      const process=rg(['--with-filename','--line-number','--no-heading','--color','never','--fixed-strings','--file',patternFile,'--',...batch],info.cwd);active=process.child;
-      active.stdout.pipe(writer,{end:false});
-      await process.done;active=null;if(writeError)throw writeError;
-      searchedFiles+=batch.length;batch=[];chars=0;
-    };
-    const direct=(await fs.stat(root)).isFile();
-    const rootDecision=permissionDecision(environment,{action:'search',path:root},mode);
     try{
+      const skipped={denied:0,approvalRequired:0,outsideProject:0};let searchedFiles=0,batch=[],chars=0;
+      const flush=async()=>{
+        if(!batch.length)return;if(writeError)throw writeError;
+        const process=rg(['--with-filename','--line-number','--no-heading','--color','never','--fixed-strings','--file',patternFile,'--',...batch],info.cwd);active=process.child;
+        active.stdout.pipe(writer,{end:false});
+        await process.done;active=null;if(writeError)throw writeError;
+        searchedFiles+=batch.length;batch=[];chars=0;
+      };
       let pending=[];
       const inspect=async()=>{
         const checked=await Promise.all(pending.map(async file=>({file,canonical:await fs.realpath(file)})));pending=[];

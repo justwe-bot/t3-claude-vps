@@ -26,10 +26,13 @@ if(process.argv[2]!=='--locked-serve'){
   let socket;try{socket=await connect();}catch(error){
     if(!['ENOENT','ECONNREFUSED'].includes(error.code))throw error;
     const log=await fs.open(path.join(directory,id+'.log'),'a',0o600);
-    // Only this adapter's relay diagnostics; never touch native history/state.
-    if((await log.stat()).size>64*1024)await log.truncate(0);
-    const child=spawn('python3',lockArgs,{detached:true,stdio:['ignore',log.fd,log.fd]});
-    let launchError;child.once('error',error=>{launchError=error;});child.unref();await log.close();
+    let launchError;
+    try{
+      // Only this adapter's relay diagnostics; never touch native history/state.
+      if((await log.stat()).size>64*1024)await log.truncate(0);
+      const child=spawn('python3',lockArgs,{detached:true,stdio:['ignore',log.fd,log.fd]});
+      child.once('error',error=>{launchError=error;});child.unref();
+    }finally{await log.close();}
     for(let n=0;n<100;n++){await new Promise(r=>setTimeout(r,100));if(launchError)throw new Error('Remote relay launcher failed: '+launchError.message);try{socket=await connect();break;}catch{}}
     if(!socket)throw new Error('Remote relay failed to start');
   }

@@ -83,7 +83,7 @@ export function muxEndpointFor(config = {}, { runtimeContextDir = path.join(here
 function cleanDaemonEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (/TOKEN|SECRET|API_KEY|ANTHROPIC|CLAUDE_CODE|CODEXHOST_RUNTIME/i.test(key)) delete env[key];
+    if (/TOKEN|SECRET|API_KEY|ANTHROPIC|CLAUDE_CODE|CODEXHOST_RUNTIME|^T3CODE_/i.test(key)) delete env[key];
   }
   return env;
 }
@@ -632,14 +632,20 @@ async function spawnDetachedDaemon(serveArgs) {
     });
     return;
   }
-  const child = spawn(process.execPath, serveArgs, {
+  // Double-fork on POSIX so the mux daemon reparents to PID 1 and survives
+  // host PPID-tree cleanup when an individual session process exits.
+  const helper = 'const {spawn}=require("node:child_process");const c=spawn(process.execPath,process.argv.slice(1),{cwd:process.cwd(),detached:true,stdio:"ignore"});c.unref();';
+  const launcher = spawn(process.execPath, ['-e', helper, '--', ...serveArgs], {
     cwd: here,
-    windowsHide: true,
     detached: true,
     stdio: 'ignore',
     env: cleanDaemonEnv(),
   });
-  child.unref();
+  await new Promise(resolve => {
+    const tm = setTimeout(() => { try { launcher.kill(); } catch {} resolve(); }, 5000);
+    launcher.once('exit', () => { clearTimeout(tm); resolve(); });
+    launcher.once('error', () => { clearTimeout(tm); resolve(); });
+  });
 }
 
 async function ensureMuxDaemon(config, endpoint) {

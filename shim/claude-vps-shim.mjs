@@ -1,7 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -51,6 +51,48 @@ const USAGE_SYNC_TIMEOUT_MS = 4_000;
 const USAGE_SYNC_MIN_INTERVAL_MS = 10_000;
 const USAGE_SYNC_MAX_PENDING = 16;
 const USAGE_SYNC_WINDOWS = ["five_hour", "seven_day"];
+const SHIM_ERROR_LOG_MAX_BYTES = 2 * 1024 * 1024;
+
+function resolveShimErrorLogPath(env = process.env) {
+  const explicit = typeof env?.CLAUDE_VPS_SHIM_ERROR_LOG === 'string' ? env.CLAUDE_VPS_SHIM_ERROR_LOG.trim() : '';
+  if (explicit === '0' || explicit.toLowerCase() === 'off') return null;
+  if (explicit) return path.resolve(explicit);
+  return path.join(path.resolve(resolveBaseHome(env)), '.claude-vps', 'logs', 'shim-errors.log');
+}
+
+function appendShimErrorLog(kind, detail = {}, env = process.env) {
+  try {
+    const logPath = resolveShimErrorLogPath(env);
+    if (!logPath) return;
+    mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    try {
+      if (statSync(logPath).size >= SHIM_ERROR_LOG_MAX_BYTES) {
+        renameSync(logPath, `${logPath}.1`);
+      }
+    } catch {}
+    const entry = {
+      at: new Date().toISOString(),
+      pid: process.pid,
+      kind,
+      ...detail,
+    };
+    appendFileSync(logPath, `${JSON.stringify(entry)}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Best-effort crash diagnostic logging only.
+  }
+}
+
+function formatErrorForLog(err) {
+  if (err instanceof Error) {
+    return {
+      name: err.name,
+      message: err.message,
+      code: err.code ?? null,
+      stack: typeof err.stack === 'string' ? err.stack.slice(0, 4000) : null,
+    };
+  }
+  return { message: String(err ?? '') };
+}
 
 function hasLocalConfig(value) {
   if (!value || typeof value !== 'object') return false;
@@ -599,14 +641,11 @@ async function verifyAcpResume(bridgeRoot, workspaceInfo, sessionId) {
         throw error;
       });
     if (!file) continue;
-    if (!(await file.stat()).isFile()) {
-      await file.close();
-      return false;
-    }
-    const stream = file.createReadStream();
-    const lines = createInterface({ input: stream, crlfDelay: Infinity });
-    let cwd;
+    let stream, lines, cwd;
     try {
+      if (!(await file.stat()).isFile()) return false;
+      stream = file.createReadStream();
+      lines = createInterface({ input: stream, crlfDelay: Infinity });
       for await (const line of lines) {
         let record;
         try { record = JSON.parse(line); } catch { continue; }
@@ -616,8 +655,8 @@ async function verifyAcpResume(bridgeRoot, workspaceInfo, sessionId) {
         }
       }
     } finally {
-      lines.close();
-      stream.destroy();
+      lines?.close();
+      stream?.destroy();
       await file.close();
     }
     if (matched || cwd !== expectedCwd) return false;
@@ -2062,6 +2101,7 @@ async function main() {
   let activeWriter = null;
   let sshExited = false;
   let remoteExitCode = null;
+  let runtimeStderrTail = '';
   const pendingFramesBeforeStart = [];
 
   const sendToRelay = frame => {
@@ -2718,6 +2758,7 @@ async function main() {
         writeStdoutFrame(buildErrorResultFrame(recoveryMsg, lastClaudeSessionId ?? sessionId, activeTurn.userMessageId));
       }
     }
+    const hadActiveTurn = Boolean(activeTurn);
     activeTurn = null;
     pendingMcpUpdate?.finish(false);
     pendingMcpUpdate = null;
@@ -2727,7 +2768,19 @@ async function main() {
     try { mcpRuntime?.closeMcpSession?.(sessionId); } catch {}
     await localMcpHub.closeAll().catch(() => {});
     await withBoundedTimeout(new Promise(resolve => process.stdout.write('', resolve)), 1000, () => {});
-    process.exit(signalStop ? 130 : code);
+    const finalExitCode = signalStop ? 130 : code;
+    if (finalExitCode !== 0 && !signalStop) {
+      appendShimErrorLog('cleanup_nonzero_exit', {
+        exitCode: finalExitCode,
+        remoteExitCode,
+        unexpectedDisconnect,
+        activeStopRequested,
+        sessionId: lastClaudeSessionId ?? sessionId,
+        hadActiveTurn,
+        stderrTail: runtimeStderrTail.slice(-2000) || null,
+      });
+    }
+    process.exit(finalExitCode);
   };
 
   for (const sig of ['SIGINT', 'SIGTERM']) {
@@ -2788,6 +2841,7 @@ async function main() {
     child.stdout.once('data', () => { stdoutReceived = true; });
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', chunk => {
+      runtimeStderrTail = (runtimeStderrTail + chunk).slice(-4000);
       if (!started) startupStderr = (startupStderr + chunk).slice(-4000);
       else process.stderr.write(chunk);
     });
@@ -2804,6 +2858,7 @@ async function main() {
       if (frame.type === 'claude_out' && typeof frame.line === 'string') {
         if (!usageSync.consumeResponseLine(frame.line)) enqueueClaudeOut(frame.line);
       } else if (frame.type === 'claude_err' && typeof frame.text === 'string') {
+        runtimeStderrTail = (runtimeStderrTail + frame.text).slice(-4000);
         process.stderr.write(frame.text);
       } else if (frame.type === 'local_req') {
         void handleLocalReq(frame);
@@ -2902,7 +2957,23 @@ function isDirectEntry(metaUrl) {
 }
 
 if (isDirectEntry(import.meta.url)) {
+  const isSelfTest = process.argv.includes('--self-test');
+  if (!isSelfTest) {
+    process.on('uncaughtException', err => {
+      appendShimErrorLog('uncaughtException', { error: formatErrorForLog(err) });
+      process.stderr.write(`Claude VPS shim uncaughtException: ${err?.stack ?? err?.message ?? err}\n`);
+      process.exit(1);
+    });
+    process.on('unhandledRejection', reason => {
+      appendShimErrorLog('unhandledRejection', { error: formatErrorForLog(reason) });
+      process.stderr.write(`Claude VPS shim unhandledRejection: ${reason?.stack ?? reason?.message ?? reason}\n`);
+      process.exit(1);
+    });
+  }
   void main().catch(err => {
+    if (!isSelfTest) {
+      appendShimErrorLog('main_rejected', { error: formatErrorForLog(err) });
+    }
     process.stderr.write(`${err?.message ?? err}\n`);
     process.exit(1);
   });

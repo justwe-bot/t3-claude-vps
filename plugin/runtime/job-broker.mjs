@@ -38,15 +38,31 @@ export async function brokerRequest(action,more={},{timeoutMs=Number(process.env
     socket.once('end',()=>{clearTimeout(timer);if(!buffer.includes('\n'))reject(lost('closed without a result'));});
   });
 }
-function cleanEnv(){const env={...process.env};for(const key of Object.keys(env))if(/TOKEN|SECRET|API_KEY|ANTHROPIC|CLAUDE|CODEXHOST_RUNTIME/i.test(key))delete env[key];return env;}
+function cleanEnv(){const env={...process.env};for(const key of Object.keys(env))if(/TOKEN|SECRET|API_KEY|ANTHROPIC|CLAUDE|CODEXHOST_RUNTIME|^T3CODE_/i.test(key))delete env[key];return env;}
 let starting;
 export async function ensureBroker(){
   if(!starting)starting=startBroker().finally(()=>{starting=null;});
   return starting;
 }
+async function spawnDetachedBroker(){
+  const serveArgs=[fileURLToPath(import.meta.url),'--serve'];
+  if(process.platform==='win32'){
+    const child=spawn(process.execPath,serveArgs,{cwd:here,windowsHide:true,detached:true,stdio:'ignore',env:cleanEnv()});child.unref();
+    return;
+  }
+  // Double-fork on POSIX so the broker reparents to PID 1 and cannot be swept
+  // up by host PPID-tree teardown when a single CLI session exits.
+  const helper='const {spawn}=require("node:child_process");const c=spawn(process.execPath,process.argv.slice(1),{cwd:process.cwd(),detached:true,stdio:"ignore"});c.unref();';
+  const launcher=spawn(process.execPath,['-e',helper,'--', ...serveArgs],{cwd:here,detached:true,stdio:'ignore',env:cleanEnv()});
+  await new Promise(resolve=>{
+    const tm=setTimeout(()=>{try{launcher.kill();}catch{}resolve();},5000);
+    launcher.once('exit',()=>{clearTimeout(tm);resolve();});
+    launcher.once('error',()=>{clearTimeout(tm);resolve();});
+  });
+}
 async function startBroker(){
   try{return await brokerRequest('ping');}catch{}
-  const child=spawn(process.execPath,[fileURLToPath(import.meta.url),'--serve'],{cwd:here,windowsHide:true,detached:true,stdio:'ignore',env:cleanEnv()});child.unref();
+  await spawnDetachedBroker();
   let last;
   for(let i=0;i<40;i++){await sleep(200);try{return await brokerRequest('ping');}catch(e){last=e;}}
   throw new Error('The local persistent task runner could not start: '+last?.message);

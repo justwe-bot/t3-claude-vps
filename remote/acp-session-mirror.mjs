@@ -99,12 +99,17 @@ async function openRegularNoFollow(filePath) {
     if (err.code === 'ENOENT' || err.code === 'ELOOP') return null;
     throw err;
   }
-  const st = await fh.stat();
-  if (!st.isFile()) {
-    await fh.close();
-    return null;
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      await fh.close();
+      return null;
+    }
+    return { fh, stat: st };
+  } catch (err) {
+    await fh.close().catch(() => {});
+    throw err;
   }
-  return { fh, stat: st };
 }
 
 function recordsBelongToWorkspace(records, allowedCwds) {
